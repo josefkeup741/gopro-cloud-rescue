@@ -1,4 +1,5 @@
 import re
+import json
 import requests
 import os
 import zipfile
@@ -60,32 +61,83 @@ def extract_ids(har_filename):
         print(f"❌ Error: Could not find '{har_filename}'. Make sure it's in the same folder as this script.")
         return None
 
+def extract_id_filename_map(har_filename):
+    """Build {media_id: filename} from api.gopro.com/media/search response bodies in the HAR.
+
+    Falls back to content_title if filename is missing. Returns {} on any parse failure.
+    """
+    mapping = {}
+    try:
+        with open(har_filename, "r", encoding="utf-8", errors="ignore") as f:
+            har = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return mapping
+
+    for entry in har.get("log", {}).get("entries", []):
+        url = (entry.get("request") or {}).get("url", "")
+        if "api.gopro.com/media/search" not in url:
+            continue
+        text = ((entry.get("response") or {}).get("content") or {}).get("text")
+        if not text:
+            continue
+        try:
+            obj = json.loads(text)
+        except (json.JSONDecodeError, TypeError):
+            continue
+
+        stack = [obj]
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, dict):
+                fid = cur.get("id")
+                name = cur.get("filename") or cur.get("content_title")
+                if isinstance(fid, str) and isinstance(name, str) and fid and name:
+                    mapping.setdefault(fid, name)
+                for v in cur.values():
+                    if isinstance(v, (dict, list)):
+                        stack.append(v)
+            elif isinstance(cur, list):
+                for v in cur:
+                    if isinstance(v, (dict, list)):
+                        stack.append(v)
+    return mapping
+
 def fetch_ids_from_api(auth_token):
-    """Pages through your GoPro media library and returns every media ID, so no HAR file is needed."""
+    """Pages through your GoPro media library and returns (media IDs, {media_id: filename}), so no HAR file is needed."""
     print("\n--- STEP 1: Fetching your media list from GoPro ---")
     found_ids = []
+    id_to_name = {}
     page = 1
     total_pages = 1
+    fields = "id,filename,content_title"
 
     while page <= total_pages:
-        params = {"per_page": 100, "page": page, "fields": "id"}
+        params = {"per_page": 100, "page": page, "fields": fields}
         response = requests.get("https://api.gopro.com/media/search", params=params, headers=api_headers(auth_token))
+        if response.status_code != 200 and fields != "id":
+            # Filenames are only for display, so if GoPro rejects the extra fields, retry with IDs alone
+            fields = "id"
+            continue
         if response.status_code != 200:
             print(f"❌ Failed to fetch page {page} of your media list (HTTP {response.status_code}).")
-            return None
+            return None, {}
 
         content = response.json()
         total_pages = content.get("_pages", {}).get("total_pages", 1)
-        found_ids.extend(item["id"] for item in content.get("_embedded", {}).get("media", []))
+        for item in content.get("_embedded", {}).get("media", []):
+            found_ids.append(item["id"])
+            name = item.get("filename") or item.get("content_title")
+            if isinstance(name, str) and name:
+                id_to_name.setdefault(item["id"], name)
         page += 1
 
     found_ids = list(dict.fromkeys(found_ids))
     if not found_ids:
         print("❌ Your GoPro media library appears to be empty.")
-        return None
+        return None, {}
 
     print(f"✅ Success! Found {len(found_ids)} unique video IDs.")
-    return found_ids
+    return found_ids, id_to_name
 
 def get_completed_ids():
     """Reads the ledger to see which videos have already been successfully extracted."""
@@ -100,8 +152,9 @@ def log_completed_ids(batch_ids):
     with open(COMPLETED_LOG, 'a') as f:
         f.write(",".join(batch_ids) + ",")
 
-def process_pipeline(all_ids, auth_token, batch_size=5):
+def process_pipeline(all_ids, auth_token, id_to_name=None, batch_size=5):
     os.makedirs(OUTPUT_FOLDER, exist_ok=True)
+    id_to_name = id_to_name or {}
     
     # Check the ledger and filter out videos we already have
     completed_ids = get_completed_ids()
@@ -127,8 +180,10 @@ def process_pipeline(all_ids, auth_token, batch_size=5):
             batch_str = ",".join(batch)
             url = f"https://api.gopro.com/media/x/zip/source?ids={batch_str}"
             
+            labels = [id_to_name.get(vid, vid) for vid in batch]
             print(f"\n📥 Processing Batch {i + 1} of {len(pending_batches)} (Contains {len(batch)} files)...")
-            
+            print(f"   Files in batch: {', '.join(labels)}")
+
             try:
                 # 1. DOWNLOAD
                 with requests.get(url, headers=api_headers(auth_token), stream=True) as response:
@@ -192,12 +247,16 @@ if __name__ == "__main__":
         raise SystemExit(1)
 
     har_input = input("Enter the name of your HAR file (or press Enter to fetch your media list straight from GoPro): ").strip()
-    ids = extract_ids(har_input) if har_input else fetch_ids_from_api(auth_token)
-    
+    if har_input:
+        ids = extract_ids(har_input)
+        id_to_name = extract_id_filename_map(har_input)
+    else:
+        ids, id_to_name = fetch_ids_from_api(auth_token)
+
     if ids:
         proceed = input("\nReady to start downloading? (y/n): ").strip().lower()
         if proceed == 'y':
-            process_pipeline(ids, auth_token)
+            process_pipeline(ids, auth_token, id_to_name)
         else:
             print("Download cancelled.")
             
